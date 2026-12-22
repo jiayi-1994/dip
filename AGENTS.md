@@ -17,6 +17,6 @@
 ### Notes
 
 - Run `go test ./...` for mirror configuration and registry selection regression tests. Also validate by building and running the tool against a real registry.
-- The tool requires network access to Docker registries at runtime and connects directly by default. Custom mirrors are opt-in via `-m` or `DOCKER_PULL_MIRRORS`; use `-m=` to force direct access, including in Windows PowerShell.
+- The tool requires network access to Docker registries (or the mirror proxy) at runtime and defaults to `hub.zstack.dpdns.org` for supported public registries. Override via `-m` or `DOCKER_PULL_MIRRORS`; use `-m=` (or empty `DOCKER_PULL_MIRRORS`) to force direct access, including in Windows PowerShell.
 - Output `.tar` files and the cache directory (`~/.docker-pull/cache`) are generated at runtime — clean them up as needed. The `.gitignore` already excludes `*.tar` and the `dip` binary.
 - No `go.sum` file exists because there are zero external dependencies.

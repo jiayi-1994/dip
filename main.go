@@ -24,7 +24,7 @@ import (
 	"time"
 )
 
-const version = "2.0.1"
+const version = "2.0.2"
 
 const (
 	defaultRegistry    = "registry-1.docker.io"
@@ -33,6 +33,7 @@ const (
 	defaultRetryCount  = 3
 	defaultRetryDelay  = 2 * time.Second
 	defaultConcurrency = 3
+	defaultMirrors     = "hub.zstack.dpdns.org"
 )
 
 // Config 配置选项
@@ -153,8 +154,8 @@ func main() {
 	fmt.Printf("仓库: %s\n", registry)
 	fmt.Printf("并发数: %d\n", config.Concurrency)
 	fmt.Printf("重试次数: %d\n", config.RetryCount)
-	if len(config.Mirrors) > 0 {
-		fmt.Printf("镜像加速器: %s\n", strings.Join(config.Mirrors, ", "))
+	if effectiveMirrors := mirrorsForRegistry(registry, config.Mirrors, true); len(effectiveMirrors) > 0 {
+		fmt.Printf("镜像加速器: %s\n", strings.Join(effectiveMirrors, ", "))
 	}
 	fmt.Println("========================================")
 
@@ -230,7 +231,11 @@ func parseFlags() Config {
 
 	var mirrors string
 	var timeout int
-	flag.StringVar(&mirrors, "m", os.Getenv("DOCKER_PULL_MIRRORS"), "镜像加速器地址列表，逗号分隔（默认直连，可通过 DOCKER_PULL_MIRRORS 配置；-m= 强制直连）")
+	defaultMirrorList := defaultMirrors
+	if envMirrors, ok := os.LookupEnv("DOCKER_PULL_MIRRORS"); ok {
+		defaultMirrorList = envMirrors
+	}
+	flag.StringVar(&mirrors, "m", defaultMirrorList, "镜像加速器地址列表，逗号分隔（默认: "+defaultMirrors+"，可通过 DOCKER_PULL_MIRRORS 覆盖；-m= 强制直连）")
 	flag.IntVar(&timeout, "timeout", int(defaultTimeout.Seconds()), "下载超时时间（秒）")
 
 	flag.Usage = func() {
@@ -244,8 +249,8 @@ func parseFlags() Config {
 		fmt.Fprintf(os.Stderr, "  -p string     Registry密码\n")
 		fmt.Fprintf(os.Stderr, "  -a string     镜像架构 (默认: %s)\n", defaultArch)
 		fmt.Fprintf(os.Stderr, "  -c int        并发下载数 (默认: %d)\n", defaultConcurrency)
-		fmt.Fprintf(os.Stderr, "  -m string     镜像加速器地址列表，逗号分隔（默认直连，可通过 DOCKER_PULL_MIRRORS 配置）\n")
-		fmt.Fprintf(os.Stderr, "                使用 -m= 忽略环境变量中的加速器并强制直连\n")
+		fmt.Fprintf(os.Stderr, "  -m string     镜像加速器地址列表，逗号分隔 (默认: %s，可通过 DOCKER_PULL_MIRRORS 覆盖)\n", defaultMirrors)
+		fmt.Fprintf(os.Stderr, "                使用 -m= 忽略默认及环境变量中的加速器并强制直连\n")
 		fmt.Fprintf(os.Stderr, "  -k            允许不安全的HTTPS连接\n")
 		fmt.Fprintf(os.Stderr, "  --retry int   下载失败重试次数 (默认: %d)\n", defaultRetryCount)
 		fmt.Fprintf(os.Stderr, "  --timeout int 下载超时时间/秒 (默认: %d)\n", int(defaultTimeout.Seconds()))
@@ -460,18 +465,96 @@ func getManifestWithRetry(ctx context.Context, client *http.Client, registry, re
 	return manifest, nil
 }
 
+var dockerHubRegistries = []string{
+	"registry-1.docker.io",
+	"docker.io",
+	"index.docker.io",
+}
+
+var proxySupportedRegistries = []string{
+	"registry-1.docker.io",
+	"docker.io",
+	"index.docker.io",
+	"k8s.gcr.io",
+	"registry.k8s.io",
+	"ghcr.io",
+	"quay.io",
+	"gcr.io",
+	"us.gcr.io",
+	"eu.gcr.io",
+	"asia.gcr.io",
+	"mirror.gcr.io",
+	"public.ecr.aws",
+	"docker.cloudsmith.io",
+	"mcr.microsoft.com",
+	"registry.gitlab.com",
+	"docker.elastic.co",
+	"nvcr.io",
+}
+
+// legacyManifestMirroredRegistries preserves the pre-existing manifest mirror list for custom mirrors.
+var legacyManifestMirroredRegistries = []string{
+	"registry-1.docker.io",
+	"docker.io",
+	"ghcr.io",
+	"k8s.gcr.io",
+	"registry.k8s.io",
+	"quay.io",
+	"mcr.microsoft.com",
+	"docker.elastic.co",
+	"nvcr.io",
+	"gcr.io",
+}
+
+func mirrorsForRegistry(registry string, mirrors []string, manifest bool) []string {
+	var selected []string
+	for _, mirror := range mirrors {
+		if mirror == defaultMirrors {
+			if contains(proxySupportedRegistries, registry) {
+				selected = append(selected, mirror)
+			}
+			continue
+		}
+		if manifest {
+			if contains(legacyManifestMirroredRegistries, registry) {
+				selected = append(selected, mirror)
+			}
+		} else if registry == defaultRegistry {
+			selected = append(selected, mirror)
+		}
+	}
+	return selected
+}
+
+func repositoryForHost(targetHost, sourceRegistry, repository string) string {
+	if targetHost == defaultMirrors && !contains(dockerHubRegistries, sourceRegistry) {
+		return sourceRegistry + "/" + repository
+	}
+	return repository
+}
+
+func setAuthHeader(req *http.Request, targetHost, auth string) {
+	if auth == "" {
+		return
+	}
+	// Never send Basic credentials to the public read-only proxy.
+	if targetHost == defaultMirrors && strings.HasPrefix(auth, "Basic ") {
+		return
+	}
+	req.Header.Set("Authorization", auth)
+}
+
 func getManifest(ctx context.Context, client *http.Client, registry, repository, tag, auth string, arch string, mirrors []string) (map[string]any, error) {
-	operation := func(registry string) (any, error) {
-		url := fmt.Sprintf("https://%s/v2/%s/manifests/%s", registry, repository, tag)
+	operation := func(targetHost string) (any, error) {
+		reqRepo := repositoryForHost(targetHost, registry, repository)
+		url := fmt.Sprintf("https://%s/v2/%s/manifests/%s", targetHost, reqRepo, tag)
 
 		req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 		if err != nil {
 			return nil, err
 		}
 
-		if auth != "" {
-			req.Header.Set("Authorization", auth)
-		}
+		setAuthHeader(req, targetHost, auth)
 
 		req.Header.Set("Accept", strings.Join([]string{
 			"application/vnd.docker.distribution.manifest.v2+json",
@@ -525,13 +608,7 @@ func getManifest(ctx context.Context, client *http.Client, registry, repository,
 
 	config := Config{
 		Registry: registry,
-		Mirrors:  []string{},
-	}
-
-	ignoreRegistry := []string{"registry-1.docker.io", "docker.io", "ghcr.io", "k8s.gcr.io", "registry.k8s.io", "quay.io", "mcr.microsoft.com", "docker.elastic.co", "nvcr.io", "gcr.io"}
-
-	if contains(ignoreRegistry, registry) {
-		config.Mirrors = mirrors
+		Mirrors:  mirrorsForRegistry(registry, mirrors, true),
 	}
 
 	result, err := tryRegistries(config, operation)
@@ -548,16 +625,15 @@ func contains(slice []string, str string) bool {
 
 func getImageConfigBlob(ctx context.Context, client *http.Client, registry, repository, configDigest, auth string, mirrors []string) (map[string]any, error) {
 	operation := func(reg string) (any, error) {
-		url := fmt.Sprintf("https://%s/v2/%s/blobs/%s", reg, repository, configDigest)
+		reqRepo := repositoryForHost(reg, registry, repository)
+		url := fmt.Sprintf("https://%s/v2/%s/blobs/%s", reg, reqRepo, configDigest)
 
 		req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 		if err != nil {
 			return nil, err
 		}
 
-		if auth != "" {
-			req.Header.Set("Authorization", auth)
-		}
+		setAuthHeader(req, reg, auth)
 
 		resp, err := client.Do(req)
 		if err != nil {
@@ -579,11 +655,7 @@ func getImageConfigBlob(ctx context.Context, client *http.Client, registry, repo
 
 	cfg := Config{
 		Registry: registry,
-		Mirrors:  []string{},
-	}
-
-	if registry == defaultRegistry {
-		cfg.Mirrors = mirrors
+		Mirrors:  mirrorsForRegistry(registry, mirrors, false),
 	}
 
 	result, err := tryRegistries(cfg, operation)
@@ -831,7 +903,8 @@ func verifyLayerDigest(filePath, expectedDigest string) error {
 
 func downloadLayerWithProgress(ctx context.Context, client *http.Client, registry, repository, digest, auth, tempDir, cacheDir string, mirrors []string, tracker *ProgressTracker) (string, error) {
 	operation := func(reg string) (any, error) {
-		url := fmt.Sprintf("https://%s/v2/%s/blobs/%s", reg, repository, digest)
+		reqRepo := repositoryForHost(reg, registry, repository)
+		url := fmt.Sprintf("https://%s/v2/%s/blobs/%s", reg, reqRepo, digest)
 
 		layerFile := filepath.Join(tempDir, strings.Replace(digest, ":", "_", 1))
 		tempFile := layerFile + ".downloading"
@@ -841,9 +914,7 @@ func downloadLayerWithProgress(ctx context.Context, client *http.Client, registr
 			return "", err
 		}
 
-		if auth != "" {
-			req.Header.Set("Authorization", auth)
-		}
+		setAuthHeader(req, reg, auth)
 
 		resp, err := client.Do(req)
 		if err != nil {
@@ -908,11 +979,7 @@ func downloadLayerWithProgress(ctx context.Context, client *http.Client, registr
 
 	cfg := Config{
 		Registry: registry,
-		Mirrors:  []string{},
-	}
-
-	if registry == defaultRegistry {
-		cfg.Mirrors = mirrors
+		Mirrors:  mirrorsForRegistry(registry, mirrors, false),
 	}
 
 	result, err := tryRegistries(cfg, operation)
